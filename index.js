@@ -3,8 +3,8 @@
 
 import fs from "node:fs";
 // import Interpreter from "./src/interpreter/index.js";
-import Lexer from "./src/lexer/index.js";
-import { TokenType } from "./src/lexer/tokens.js";
+import Lexer from "./src/lexer.js";
+import { TokenType } from "./src/tokens.js";
 
 // First 2 arguments are executable path and this file's path
 const args = process.argv.slice(2);
