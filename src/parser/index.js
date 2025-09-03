@@ -36,6 +36,10 @@ import {
     ZoopStmt,
 } from "./statements.js";
 
+export function validVariableId(val) {
+    return /^[_a-zA-Z]+[_a-zA-Z\d]*$/g.test(val);
+}
+
 /**
  * @implements {Assertable}
  */

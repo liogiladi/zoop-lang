@@ -1,117 +1,89 @@
 "use strict";
 
-import {ASSERT, clamp, ErrorType, isNum, raiseError} from "../utils.js";
-import {
-    CHAR_TO_TOKEN_TYPE,
-    DATA_TYPES, SLICES_SORTED, SLICES_TO_TOKEN_TYPE,
-    Token,
-    TokenType,
-    UNARY_OPERATORS,
-    validVariableId
-} from "./tokens.js";
+import assert from "node:assert";
+import { _assert, ErrorType, isDigit, isNum, Position, raiseError } from "../utils.js";
+import { CHAR_TO_TOKEN_TYPE, LEXEME_TO_TOKEN_TYPE, Token, TokenType } from "./tokens.js";
 
-/**
- * @implements {Assertable}
- */
 export default class Lexer {
-    /** @type {Token[]} **/
+    #srcCode;
     #tokens;
-    /** @type {Position} **/
     #position;
-    /** @type {number} **/
     #currentCharIndex;
 
-    /**
-     * @readonly
-     * @type {string}
-     */
-    #code;
-
-    /**
-     * @param {string} code
-     */
-    constructor(code) {
-        this.#code = code;
-        this.#tokens = [];
-        this.#position = [1, 0];
-        this.#currentCharIndex = 0;
+    #sorted_long_lexemes;
+    constructor() {
+        this.#sorted_long_lexemes = Object.keys(LEXEME_TO_TOKEN_TYPE).sort((a, b) => a.length < b.length ? 1 : -1);
     }
 
     /**
-     * @returns {Token[]}
+     * @returns array of tokens
      */
-    tokenize() {
-        while (this.#currentCharIndex < this.#code.length) {
-            const char = this.#code[this.#currentCharIndex];
-            /** @type {symbol | undefined} **/
-            const charTokenType = CHAR_TO_TOKEN_TYPE[char];
+    tokenize(srcCode) {
+        this.#srcCode = srcCode;
+        this.#tokens = [];
+        this.#position = new Position(1, 1, 0);
+        this.#currentCharIndex = 0;
 
-            switch (charTokenType) {
-                case TokenType.NONE:
-                    const previousToken = this.#tokens.at(-1);
+        assert(this.#srcCode);
 
-                    this.#assert(
-                        !UNARY_OPERATORS.filter((o) => o !== "-").includes(previousToken?.lexeme),
-                        `Prefix unary operator '${previousToken?.lexeme}' must be adjacent to its operands`,
-                    );
+        while (this.#currentCharIndex < this.#srcCode.length) {
+			const char = this.#srcCode[this.#currentCharIndex];
+			let tokenType = CHAR_TO_TOKEN_TYPE[char];
 
-                    this.#forward();
-                    continue;
-                case TokenType.NEW_LINE:
+            if (tokenType) {
+				if(tokenType == TokenType.NONE) {
+					this.#forward();
+					continue;
+				}
+                if (tokenType == TokenType.NEW_LINE) {
                     this.#newLine();
                     continue;
-                case TokenType.VARIABLE:
-                    this.#variable();
-                    continue;
-                case TokenType.COLON:
-                    this.#type();
-                    continue;
-            }
+                }
 
-            if (charTokenType) {
                 this.#tokens.push(
                     Token.init({
-                        type: charTokenType,
+                        type: tokenType,
                         lexeme: char,
-                        position: [...this.#position],
-                        absPosition: this.#currentCharIndex,
+                        position: {...this.#position},
                     }),
                 );
                 this.#forward();
-            } else if (char === '"' || char === "`") {
-                this.#literalRange(char);
-            } else if (isNum(char)) {
+                continue;
+            }
+
+            if (char === '"' || char === "`") {
+                this.#rangedLiteral(char);
+            } else if (isDigit(Number(char))) {
                 this.#number();
-            } else if (/[tf]/.test(char) && this.#bool()) {
-            } else if (this.#code.slice(this.#currentCharIndex, this.#currentCharIndex + 3) === "--*") {
+            } else if (this.#srcCode.slice(this.#currentCharIndex, this.#currentCharIndex + 3) === "--*") {
                 this.#blockComment();
-            } else if (this.#code.slice(this.#currentCharIndex, this.#currentCharIndex + 2) === "--") {
+            } else if (this.#srcCode.slice(this.#currentCharIndex, this.#currentCharIndex + 2) === "--") {
                 this.#comment();
-            } else if (this.#slice()) {
             } else {
-                raiseError(this.#code, "Invalid syntax", this.#position);
+                if (this.#keyword()) continue;
+				if (this.#identifier()) continue;
+
+				raiseError(this.#srcCode, ErrorType.SyntaxError, `Unknown token '${this.#srcCode[this.#currentCharIndex]}'`, this.#position);
             }
         }
 
-        return this.#tokens;
+		return this.#tokens;
     }
 
-    /**
-     * @param {unknown} value
-     * @param {string} error
-     */
-    #assert(value, error) {
-        return ASSERT(
+    #assert(value, error_message) {
+        return _assert(
             value,
-            [ErrorType.SyntaxError, error],
-            this.#code,
+            ErrorType.SyntaxError,
+            error_message,
+            this.#srcCode,
             this.#position,
         );
     }
 
     #forward(times = 1) {
         this.#currentCharIndex += times;
-        this.#position[1] += times;
+        this.#position.col += times;
+        this.#position.absPosition += times;
     }
 
     #newLine() {
@@ -119,314 +91,185 @@ export default class Lexer {
             Token.init({
                 type: TokenType.NEW_LINE,
                 lexeme: "\n",
-                position: [...this.#position],
+                position: {...this.#position},
                 absPosition: this.#currentCharIndex,
             }),
         );
-        this.#position[0]++;
-        this.#position[1] = 0;
+        this.#position.line++;
+        this.#position.col = 1;
+        this.#position.absPosition++;
         this.#currentCharIndex++;
     }
 
-    #variable() {
-        const mutableLexeme = this.#code[this.#currentCharIndex];
-        let id = "";
+    #rangedLiteral(char) {
+        assert(char == "\"" || char == "`");
 
-        this.#forward();
-
-        while (
-            /^[a-zA-Z\d]+$/.test(this.#code[this.#currentCharIndex]) &&
-            this.#currentCharIndex < this.#code.length
-            ) {
-            id += this.#code[this.#currentCharIndex];
-            this.#assert(validVariableId(id), "Invalid identifier");
-            this.#forward();
-        }
-
-        this.#tokens.push(
-            Token.init({
-                type: TokenType.VARIABLE,
-                lexeme: `${mutableLexeme}${id}`,
-                value: id,
-                position: [...this.#position],
-                absPosition: this.#currentCharIndex,
-            }),
-        );
-    }
-
-    #type() {
-        this.#tokens.push(
-            Token.init({
-                type: TokenType.COLON,
-                lexeme: ":",
-                position: [...this.#position],
-                absPosition: this.#currentCharIndex,
-            }),
-        );
-
-        this.#forward();
-
-        const type = DATA_TYPES.find((t) =>
-            t ===
-            this.#code.slice(
-                this.#currentCharIndex,
-                this.#currentCharIndex + t.length,
-            )
-        );
-
-        this.#assert(
-            type,
-            `${
-                [" ", "\n"].includes(this.#code?.[this.#currentCharIndex])
-                    ? "Missing"
-                    : "Invalid"
-            } data type`,
-        );
-
-        this.#tokens.push(
-            Token.init({
-                type: TokenType.KEYWORD,
-                lexeme: type,
-                position: [...this.#position],
-                absPosition: this.#currentCharIndex,
-            }),
-        );
-        this.#forward(type.length);
-    }
-
-    /**
-     * @param {'"' | "`"} char
-     */
-    #literalRange(char) {
         let lexeme = char;
-        /** @type {Position} **/
-        const position = [...this.#position];
-        const startI = this.#currentCharIndex;
+        const startPosition = this.#position;
+        const typeName = char == "\"" ? "string" : "label";
 
         this.#forward();
 
         do {
-            lexeme += this.#code[this.#currentCharIndex];
+            lexeme += this.#srcCode[this.#currentCharIndex];
             this.#forward();
 
-            if (lexeme.endsWith(char)) break;
-        } while (this.#currentCharIndex < this.#code.length);
+            if (lexeme.endsWith(char)) {
+				this.#forward();
+				break;
+			}
+        } while (this.#currentCharIndex < this.#srcCode.length);
 
-        if (
-            this.#currentCharIndex > this.#code.length || !lexeme.endsWith(char)
-        ) {
-            this.#position[1] = startI;
-            raiseError(this.#code, "Unclosed string", this.#position);
+        if (this.#currentCharIndex > this.#srcCode.length || !lexeme.endsWith(char)) {
+            raiseError(this.#srcCode, `Unterminated ${typeName}`, startPosition);
         }
 
         this.#tokens.push(
             Token.init({
-                type: TokenType.LITERAL,
+                type: char == "\"" ? TokenType.STR_LITERAL : TokenType.LABEL_LITERAL,
                 lexeme: lexeme,
-                value: lexeme.slice(1, -1),
-                position,
-                absPosition: this.#currentCharIndex,
+                position: {...this.#position},
             }),
         );
     }
 
     #number() {
-        let lexeme = this.#code[this.#currentCharIndex];
-        /** @type {Position} **/
-        const position = [...this.#position];
+        let lexeme = this.#srcCode[this.#currentCharIndex];
+        const startPosition = {...this.#position};
 
         this.#forward();
 
+		let type = TokenType.INT_LITERAL; 
+
+		// !["\r", "\n"].includes(this.#srcCode[this.#currentCharIndex]) &&
         while (
-            (isNum(this.#code[this.#currentCharIndex]) ||
-                this.#code[this.#currentCharIndex] === ".") &&
-            !["\r", "\n"].includes(this.#code[this.#currentCharIndex]) &&
-            this.#currentCharIndex < this.#code.length
-            ) {
-            lexeme += this.#code[this.#currentCharIndex];
-            this.#assert(isNum(lexeme), "Invalid number literal");
-
+            isDigit(this.#srcCode[this.#currentCharIndex]) &&
+            this.#currentCharIndex < this.#srcCode.length
+        ) {
+			lexeme += this.#srcCode[this.#currentCharIndex];
+			console.log(`'${lexeme}'`);
+			
+            _assert(isNum(lexeme), "Invalid number literal", this.#srcCode, this.#position);
             this.#forward();
-        }
-
-        if (this.#code[this.#currentCharIndex] === "u") {
-            lexeme += this.#code[this.#currentCharIndex];
-            this.#forward();
+			
+			if(this.#srcCode[this.#currentCharIndex] == '.') {
+				if(type == TokenType.DEC_LITERAL) {
+					break;
+				}
+				
+				this.#forward();
+				type = TokenType.DEC_LITERAL;
+			}
         }
 
         this.#tokens.push(
             Token.init({
-                type: TokenType.LITERAL,
+                type: TokenType.INT_LITERAL,
                 lexeme,
-                value: Number.parseFloat(lexeme),
-                position,
-                absPosition: this.#currentCharIndex,
+                position: startPosition,
             }),
         );
     }
 
-    /**
-     * @returns {boolean}
-     */
-    #bool() {
-        const boolValue = this.#code.slice(
-            this.#currentCharIndex,
-            this.#currentCharIndex + 4,
-        ) === "true"
-            ? true
-            : this.#code.slice(
-                this.#currentCharIndex,
-                this.#currentCharIndex + 5,
-            ) === "false"
-                ? false
-                : null;
-
-        if (boolValue !== null) {
-            const lexeme = boolValue + "";
-
-            this.#tokens.push(
-                Token.init({
-                    type: TokenType.LITERAL,
-                    lexeme,
-                    value: boolValue,
-                    position: [...this.#position],
-                    absPosition: this.#currentCharIndex,
-                }),
-            );
-
-            this.#forward(lexeme.length);
-            return true;
-        }
-
-        return false;
-    }
-
     #blockComment() {
-        /** @type {Position} **/
-        const position = [...this.#position];
-        const absPosition = this.#currentCharIndex;
-        this.#forward(2);
+        const startPosition = {...this.#position};
+        this.#forward(3);
 
-        let value = "";
+        let comment = "";
 
         while (
-            this.#code.slice(
-                this.#currentCharIndex,
-                this.#currentCharIndex + 3,
-            ) !== "*--" &&
-            this.#currentCharIndex < this.#code.length
-            ) {
-            value += this.#code[this.#currentCharIndex];
-
-            if (this.#code[this.#currentCharIndex] === "\n") this.#position[0]++;
+            this.#srcCode.slice(this.#currentCharIndex, this.#currentCharIndex + 3) !== "*--" &&
+            this.#currentCharIndex < this.#srcCode.length
+        ) {
+            comment += this.#srcCode[this.#currentCharIndex];
+            if (this.#srcCode[this.#currentCharIndex] === "\n") this.#position.line++;
             this.#forward();
         }
 
-        this.#assert(
-            this.#currentCharIndex < this.#code.length,
-            "Unclosed block comment",
+        _assert(
+            this.#currentCharIndex < this.#srcCode.length,
+            "Unterminated block comment",
+			this.#srcCode,
+			this.#position
         );
 
-        this.#forward();
-        this.#forward();
-        this.#forward();
+        this.#forward(3);
 
         this.#tokens.push(
             Token.init({
                 type: TokenType.BLOCK_COMMENT,
-                lexeme: `--*${value}*--`,
-                value,
-                position,
-                absPosition,
+                lexeme: `--*${comment}*--`,
+                position: startPosition,
             }),
         );
     }
 
     #comment() {
-        /** @type {Position} **/
-        const position = [...this.#position];
-        const absPosition = this.#currentCharIndex;
+        const startPosition = {...this.#position};
         this.#forward(2);
 
-        let value = "";
+        let comment = "";
 
         while (
-            !["\n", "\x00"].includes(this.#code[this.#currentCharIndex]) &&
-            this.#currentCharIndex < this.#code.length
-            ) {
-            value += this.#code[this.#currentCharIndex];
+            !["\n", "\x00"].includes(this.#srcCode[this.#currentCharIndex]) &&
+            this.#currentCharIndex < this.#srcCode.length
+        ) {
+            comment += this.#srcCode[this.#currentCharIndex];
             this.#forward();
         }
 
         this.#tokens.push(
             Token.init({
                 type: TokenType.COMMENT,
-                lexeme: `--${value}`,
-                value,
-                position,
-                absPosition,
+                lexeme: `--${comment}`,
+                position: startPosition,
             }),
         );
     }
 
-    /**
-     * @returns {boolean}
-     */
-    #slice() {
+	#keyword() {
+		for (const lexeme of this.#sorted_long_lexemes) {
+			if (this.#position.absPosition + lexeme.length >= this.#srcCode.length) continue;
 
-        const slice = SLICES_SORTED.find(
-            (x) =>
-                x ===
-                this.#code.slice(
-                    this.#currentCharIndex,
-                    this.#currentCharIndex + x.length,
-                ),
-        );
+			if (lexeme == this.#srcCode.slice(this.#position.absPosition, this.#position.absPosition + lexeme.length)) {
+				this.#tokens.push(
+					Token.init({
+						type: LEXEME_TO_TOKEN_TYPE[lexeme],
+						lexeme: lexeme,
+						position: {...this.#position},
+					}),
+				);
+				this.#forward(lexeme.length);
+				return true;
+			}
+		}
+		return false;
+	}
 
-        if (slice) {
-            const type = SLICES_TO_TOKEN_TYPE[slice];
+	#identifier() {
+		let startChar = this.#srcCode[this.#currentCharIndex]; 
+		if(/^[_a-zA-Z]$/.test(startChar)) {
+			let lexeme = startChar;
+			this.#forward();
 
-            // Errors
-            if (type === TokenType.FLOW_IN) {
-                const variableDeclaration =
-                    this.#tokens.at(-1)?.type === TokenType.KEYWORD &&
-                    this.#tokens.at(-2)?.type === TokenType.COLON &&
-                    this.#tokens.at(-3)?.type === TokenType.VARIABLE;
+			const startPosition = {...this.#position};
 
-                const zoopDeclaration =
-                    this.#tokens.at(-1)?.type === TokenType.LITERAL &&
-                    /^`.+`$/g.test(this.#tokens.at(-1)?.lexeme || "") &&
-                    ((this.#tokens.at(-2)?.lexeme === "zoop") ||
-                        (
-                            this.#tokens.at(-2)?.type === TokenType.KEYWORD &&
-                            this.#tokens.at(-3)?.type === TokenType.COLON &&
-                            this.#tokens.at(-4)?.lexeme === "zoop"
-                        ));
+			while(/^[_a-zA-Z0-9]$/.test(this.#srcCode[this.#position.absPosition])) {
+				lexeme += this.#srcCode[this.#position.absPosition];
+				this.#forward();
+			}
 
-                this.#assert(
-                    this.#tokens.at(-1)?.type === TokenType.VARIABLE ||
-                    variableDeclaration || zoopDeclaration,
-                    "Flow In ('<-') must be to a variable or a zoop declaration only",
-                );
-            }
+			this.#tokens.push(
+				Token.init({
+					type: TokenType.IDENTIFIER,
+					lexeme: lexeme,
+					position: startPosition,
+				}),
+			);
 
-            /** @type {Position} **/
-            const position = [...this.#position];
-            position[1] = Math.max(0, position[1] - slice.length - 1);
+			return true;
+		}
 
-            this.#tokens.push(
-                Token.init({
-                    type: SLICES_TO_TOKEN_TYPE[slice],
-                    lexeme: slice,
-                    position,
-                    absPosition: this.#currentCharIndex,
-                }),
-            );
-
-            this.#forward(slice.length);
-            return true;
-        }
-
-        return false;
-    }
+		return false;
+	}
 }
